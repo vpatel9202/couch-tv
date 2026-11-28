@@ -9,7 +9,7 @@ url: https://github.com/Seagey/couch-tv
 arch:
   - aarch64
   - amd64
-image: ghcr.io/seagey/couch-tv-app-{arch}
+image: ghcr.io/vpatel9202/couch-tv-app-{arch}
 startup: application
 boot: auto
 # Wake-on-LAN, finding TVs on the network and the phone remote on port 5400 all need the real network.
