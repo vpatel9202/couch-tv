@@ -67,14 +67,17 @@ class HttpMode(unittest.TestCase):
         cls.log = tempfile.TemporaryFile()
         cls.proc, cls.port = cls.start("1.5", cls.log)
         cls.proc2, cls.port2 = cls.start("12", subprocess.DEVNULL)
+        cls.proc3, cls.port3 = cls.start("12", subprocess.DEVNULL, COUCH_MCP_ALLOW_POWER_OFF="1", COUCH_MCP_ALLOW_SETTINGS="1")
 
     @classmethod
-    def start(cls, wait, log):
+    def start(cls, wait, log, **extra):
         port = free_port()
         env = dict(os.environ, COUCH_MCP_HTTP="1", COUCH_MCP_PORT=str(port), COUCH_MCP_WAIT=wait,
                    BRIDGE_URL="http://127.0.0.1:%d" % cls.bridge.server_address[1], BRIDGE_KEY=KEY,
                    COUCH_CONFIG=os.path.join(HERE, "no-such-config.json"))
         env.pop("COUCH_MCP_ALLOW_POWER_OFF", None)
+        env.pop("COUCH_MCP_ALLOW_SETTINGS", None)
+        env.update(extra)
         proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "bridge", "mcp_server.py")], env=env,
                                 stdout=subprocess.DEVNULL, stderr=log)
         for _ in range(100):
@@ -86,7 +89,7 @@ class HttpMode(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        for p in (cls.proc, cls.proc2):
+        for p in (cls.proc, cls.proc2, cls.proc3):
             p.terminate()
             p.wait(timeout=10)
         cls.bridge.shutdown()
@@ -119,12 +122,47 @@ class HttpMode(unittest.TestCase):
         self.assertIn("switched off", r.content[0].text)
         r = self.run_tools(lambda s: s.call_tool("tv_off_after_episode", {}))
         self.assertIn("switched off", r.content[0].text)
-        for k in ("power", "sleep", "POWER"):
+        for k in ("power", "sleep", "POWER", " SLEEP "):
             r = self.run_tools(lambda s: s.call_tool("tv_key", {"key": k}))
             self.assertIn("switched off", r.content[0].text)
+        # each TV maker's raw name for off (Android, Samsung, Roku, VIZIO, TiVo): no raw names at all
+        for k in ("KEYCODE_POWER", "keycode_sleep", "KEY_POWER", "PowerOff", "power_toggle", "1012"):
+            r = self.run_tools(lambda s: s.call_tool("tv_key", {"key": k}))
+            self.assertIn("Only the keys named", r.content[0].text)
         r = self.run_tools(lambda s: s.call_tool("tv_power", {"state": "toggle"}))
         self.assertIn("switched off", r.content[0].text)
         self.assertEqual(SEEN, [])
+
+    def test_launch_refuses_links(self):
+        for link in ("intent://#Intent;action=android.settings.SETTINGS;end", "https://example.com"):
+            r = self.run_tools(lambda s: s.call_tool("tv_launch", {"app": link}))
+            self.assertIn("Links can't be opened", r.content[0].text)
+        tools = {t.name: t for t in self.run_tools(lambda s: s.list_tools()).tools}
+        self.assertNotIn("by link", tools["tv_launch"].description)
+        self.assertEqual(SEEN, [])
+        for app in ("netflix", "com.netflix.ninja"):
+            self.run_tools(lambda s: s.call_tool("tv_launch", {"app": app}))
+        self.assertEqual([x[2] for x in SEEN], [{"app": "netflix"}, {"app": "com.netflix.ninja"}])
+
+    def test_allowing_power_off_allows_only_power_off(self):
+        for k in ("power", "sleep"):
+            self.run_tools(lambda s: s.call_tool("tv_key", {"key": k}), self.port3)
+        self.assertEqual([x[2]["key"] for x in SEEN], ["power", "sleep"])
+        r = self.run_tools(lambda s: s.call_tool("tv_key", {"key": "KEY_POWER"}), self.port3)
+        self.assertIn("Only the keys named", r.content[0].text)
+        self.assertEqual(len(SEEN), 2)
+
+    def test_settings_are_refused_unless_allowed(self):
+        for app in ("settings", "bluetooth", "network", "com.android.tv.settings", "com.amazon.tv.settings.v2",
+                    "com.palm.app.settings", " settings "):
+            r = self.run_tools(lambda s: s.call_tool("tv_launch", {"app": app}))
+            self.assertIn("settings from here is switched off", r.content[0].text)
+        r = self.run_tools(lambda s: s.call_tool("tv_key", {"key": "Settings"}))
+        self.assertIn("settings from here is switched off", r.content[0].text)
+        self.assertEqual(SEEN, [])
+        self.run_tools(lambda s: s.call_tool("tv_launch", {"app": "settings"}), self.port3)
+        self.run_tools(lambda s: s.call_tool("tv_key", {"key": "settings"}), self.port3)
+        self.assertEqual([x[1] for x in SEEN], ["/api/launch", "/api/key"])
 
     def test_power_on_works(self):
         self.run_tools(lambda s: s.call_tool("tv_power", {"state": "on"}))
@@ -198,7 +236,8 @@ class StdioMode(unittest.TestCase):
         with patch.object(mcp_server, "call", lambda *a, **k: seen.append(a) or {"ok": True}):
             mcp_server.power("off")
             mcp_server.key("power")
-        self.assertEqual([a[1] for a in seen], ["/api/power", "/api/key"])
+            mcp_server.launch("intent://x#Intent;end")
+        self.assertEqual([a[1] for a in seen], ["/api/power", "/api/key", "/api/launch"])
 
 
 if __name__ == "__main__":
